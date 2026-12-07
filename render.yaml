@@ -1,0 +1,16 @@
+# Render Blueprint: lets Render set the game up from this file in one click.
+# https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: faux-pas
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
