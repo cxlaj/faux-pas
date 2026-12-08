@@ -1,10 +1,13 @@
 import { useState, type ReactNode } from "react";
 import { leaveRoom, useApp } from "../lib/store";
 import { Icon, Logo, Modal, MuteButton } from "./ui";
+import { VoteKickModal } from "./VoteKick";
 
 export function TopBar({ children }: { children?: ReactNode }) {
   const code = useApp((s) => s.state?.code);
+  const isPublic = useApp((s) => !!s.state?.isPublic);
   const [confirm, setConfirm] = useState(false);
+  const [voting, setVoting] = useState(false);
   return (
     <header className="relative z-20 flex items-center gap-2 px-3 py-2 sm:gap-3 sm:px-5 sm:py-3">
       <div className="shrink-0">
@@ -16,10 +19,16 @@ export function TopBar({ children }: { children?: ReactNode }) {
           {code}
         </span>
       )}
+      {isPublic && (
+        <button className="btn btn-white btn-sm !px-2.5" onClick={() => setVoting(true)} aria-label="Vote to remove a player" title="Vote to remove a player">
+          <Icon name="flag" size={20} />
+        </button>
+      )}
       <MuteButton />
       <button className="btn btn-white btn-sm !px-2.5" onClick={() => setConfirm(true)} aria-label="Leave room" title="Leave room">
         <Icon name="exit" size={20} />
       </button>
+      {voting && <VoteKickModal onClose={() => setVoting(false)} />}
       {confirm && (
         <Modal onClose={() => setConfirm(false)}>
           <h2 className="font-display text-2xl font-bold">Leave this room?</h2>

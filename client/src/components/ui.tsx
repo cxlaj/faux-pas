@@ -19,6 +19,7 @@ const PATHS: Record<string, ReactNode> = {
   ),
   crown: <path d="M3 8l4 4 5-7 5 7 4-4-2 11H5Z" />,
   x: <path d="M6 6l12 12M18 6L6 18" />,
+  flag: <path d="M5 21V4M5 4h12l-2.5 4L17 12H5" />,
   check: <path d="M4 12.5l5 5L20 6.5" />,
   sound: (
     <>

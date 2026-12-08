@@ -3,7 +3,7 @@ import { PLAYER_COLORS } from "../../../shared/protocol";
 import { AvatarEditor } from "../components/AvatarEditor";
 import { Avatar } from "../components/Avatar";
 import { Doodles, Icon, Logo, MuteButton } from "../components/ui";
-import { createRoom, joinRoom, loadProfile, navigate, toast, useApp, type Profile } from "../lib/store";
+import { createRoom, joinRoom, loadProfile, navigate, quickPlay, toast, useApp, type Profile } from "../lib/store";
 import { sfx } from "../lib/sound";
 
 export function Home({ inviteCode }: { inviteCode?: string }) {
@@ -27,7 +27,16 @@ export function Home({ inviteCode }: { inviteCode?: string }) {
     return true;
   };
 
-  const onCreate = () => guard() && void createRoom({ ...profile, name: profile.name.trim() });
+  const [busy, setBusy] = useState<"play" | "create" | null>(null);
+  const run = async (kind: "play" | "create") => {
+    if (!guard()) return;
+    setBusy(kind);
+    const p = { ...profile, name: profile.name.trim() };
+    await (kind === "play" ? quickPlay(p) : createRoom(p));
+    setBusy(null);
+  };
+  const onPlay = () => void run("play");
+  const onCreate = () => void run("create");
   const onJoin = (c: string) => {
     if (!guard()) return;
     if (c.replace(/[^A-Za-z0-9]/g, "").length < 4) return toast("Enter the room code your friend sent you.", "error");
@@ -58,7 +67,7 @@ export function Home({ inviteCode }: { inviteCode?: string }) {
               onAvatar={(avatar) => setProfile((p) => ({ ...p, avatar }))}
               onColor={(color) => setProfile((p) => ({ ...p, color }))}
               autoFocus={!profile.name}
-              onSubmit={() => (inviteCode ? onJoin(inviteCode) : onCreate())}
+              onSubmit={() => (inviteCode ? onJoin(inviteCode) : onPlay())}
             />
           </section>
 
@@ -80,15 +89,22 @@ export function Home({ inviteCode }: { inviteCode?: string }) {
               </>
             ) : (
               <>
-                <button className="btn btn-primary w-full py-4 text-2xl" disabled={joining || conn !== "online"} onClick={onCreate}>
-                  <Icon name="plus" size={24} strokeWidth={3} />
-                  {joining ? "Creating…" : "Create private room"}
-                </button>
+                <div>
+                  <button className="btn btn-primary w-full py-5 text-3xl" disabled={joining || conn !== "online"} onClick={onPlay}>
+                    <Icon name="play" size={28} />
+                    {busy === "play" ? "Finding a game…" : "Play"}
+                  </button>
+                  <p className="mt-2 text-center text-sm font-bold text-ink-soft">Jump into a public game with other players</p>
+                </div>
                 <div className="flex items-center gap-3 text-sm font-extrabold uppercase tracking-wider text-ink-soft">
                   <span className="h-[3px] flex-1 rounded bg-ink/15" />
-                  or join friends
+                  or play with friends
                   <span className="h-[3px] flex-1 rounded bg-ink/15" />
                 </div>
+                <button className="btn btn-sun w-full" disabled={joining || conn !== "online"} onClick={onCreate}>
+                  <Icon name="plus" size={20} strokeWidth={3} />
+                  {busy === "create" ? "Creating…" : "Create private room"}
+                </button>
                 <form
                   className="flex gap-2"
                   onSubmit={(e) => {

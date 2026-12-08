@@ -83,6 +83,37 @@ function newRoomCode() {
 
 const isFn = (f: unknown): f is (...a: any[]) => void => typeof f === "function";
 
+/** Per-IP limit on opening new rooms. Returns an error message, or null if allowed. */
+function canOpenRoom(socket: Sock): string | null {
+  const ip = clientIp(socket);
+  let limiter = createLimiters.get(ip);
+  if (!limiter) createLimiters.set(ip, (limiter = new RateLimiter(ROOMS_PER_IP_PER_MIN, ROOMS_PER_IP_PER_MIN / 60)));
+  if (!limiter.take()) return "You're creating rooms too fast. Try again in a minute.";
+  if (rooms.size >= MAX_ROOMS) return "The server is full right now. Try again soon.";
+  return null;
+}
+
+/**
+ * Best public room for a new player: lobbies first (fullest first, so games
+ * start sooner), then rooms showing results, then rooms mid-round, where the
+ * player watches and joins from the next round.
+ */
+function findPublicRoom(ip: string, exclude?: string): Room | null {
+  let best: Room | null = null;
+  let bestRank = -1;
+  for (const room of rooms.values()) {
+    if (!room.isPublic || room.isFull || room.code === exclude || room.isBanned(undefined, ip)) continue;
+    const connected = room.connectedPlayers().length;
+    if (connected === 0) continue;
+    const rank = (room.phase === "lobby" ? 2000 : room.phase === "results" ? 1000 : 0) + connected;
+    if (rank > bestRank) {
+      best = room;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
 io.on("connection", (socket: Sock) => {
   const drawLimiter = new RateLimiter(160, 90);
   const eventLimiter = new RateLimiter(30, 10);
@@ -124,13 +155,10 @@ io.on("connection", (socket: Sock) => {
   socket.on("room:create", (p, ack) => {
     if (!isFn(ack)) return;
     try {
-      const ip = clientIp(socket);
-      let limiter = createLimiters.get(ip);
-      if (!limiter) createLimiters.set(ip, (limiter = new RateLimiter(ROOMS_PER_IP_PER_MIN, ROOMS_PER_IP_PER_MIN / 60)));
-      if (!limiter.take()) return ack({ ok: false, error: "You're creating rooms too fast. Try again in a minute." });
-      if (rooms.size >= MAX_ROOMS) return ack({ ok: false, error: "The server is full right now. Try again soon." });
       const name = cleanName(p?.name);
       if (!name) return ack({ ok: false, error: "Pick a name first." });
+      const blocked = canOpenRoom(socket);
+      if (blocked) return ack({ ok: false, error: blocked });
       leaveCurrent();
       const code = newRoomCode();
       const room = new Room(code, io);
@@ -141,6 +169,31 @@ io.on("connection", (socket: Sock) => {
     } catch (err) {
       console.error("create error", err);
       ack({ ok: false, error: "Couldn't create a room." });
+    }
+  });
+
+  socket.on("room:quickplay", (p, ack) => {
+    if (!isFn(ack)) return;
+    try {
+      const name = cleanName(p?.name);
+      if (!name) return ack({ ok: false, error: "Pick a name first." });
+      // Don't drop someone straight back into the public room they're leaving.
+      const ip = clientIp(socket);
+      let room = findPublicRoom(ip, socket.data.roomCode);
+      if (!room) {
+        const blocked = canOpenRoom(socket);
+        if (blocked) return ack({ ok: false, error: blocked });
+        const code = newRoomCode();
+        room = new Room(code, io, true);
+        rooms.set(code, room);
+      }
+      leaveCurrent();
+      const player = room.addPlayer(name, cleanAvatar(p?.avatar), typeof p?.color === "string" ? p.color : undefined, ip);
+      room.attach(player, socket);
+      ack({ ok: true, code: room.code, playerId: player.id, token: player.token });
+    } catch (err) {
+      console.error("quickplay error", err);
+      ack({ ok: false, error: "Couldn't find a game. Try again." });
     }
   });
 
@@ -159,11 +212,15 @@ io.on("connection", (socket: Sock) => {
         room.attach(existing, socket);
         return ack({ ok: true, code, playerId: existing.id, token: existing.token });
       }
+      // Players already in the room may reconnect; a new player from the address
+      // of someone voted out of this public room may not.
+      if (room.isPublic && room.isBanned(undefined, clientIp(socket)))
+        return ack({ ok: false, error: "You were removed from this room." });
       const name = cleanName(p?.name);
       if (!name) return ack({ ok: false, error: "Pick a name first." });
-      if (room.isFull) return ack({ ok: false, error: "This room is full (12 players max)." });
+      if (room.isFull) return ack({ ok: false, error: `This room is full (${room.maxPlayers} players max).` });
       leaveCurrent();
-      const player = room.addPlayer(name, cleanAvatar(p?.avatar), typeof p?.color === "string" ? p.color : undefined);
+      const player = room.addPlayer(name, cleanAvatar(p?.avatar), typeof p?.color === "string" ? p.color : undefined, clientIp(socket));
       room.attach(player, socket);
       ack({ ok: true, code, playerId: player.id, token: player.token });
     } catch (err) {
@@ -188,6 +245,7 @@ io.on("connection", (socket: Sock) => {
   }));
   socket.on("host:settings", withRoom((room, id, s) => room.updateSettings(id, s)));
   socket.on("host:kick", withRoom((room, id, target) => typeof target === "string" && room.kick(id, target)));
+  socket.on("kick:vote", withRoom((room, id, target) => typeof target === "string" && room.voteKick(id, target)));
   socket.on("host:start", withRoom((room, id) => room.startGame(id)));
   socket.on("host:next", withRoom((room, id) => room.next(id)));
   socket.on("host:lobby", withRoom((room, id) => room.backToLobby(id)));

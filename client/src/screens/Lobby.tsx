@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { MAX_PLAYERS, MIN_PLAYERS, type PublicPlayer } from "../../../shared/protocol";
+import { MIN_PLAYERS, type PublicPlayer } from "../../../shared/protocol";
 import { Avatar } from "../components/Avatar";
 import { AvatarEditor } from "../components/AvatarEditor";
 import { Chat } from "../components/Chat";
 import { SettingsPanel } from "../components/SettingsPanel";
+import { useServerNow } from "../components/Timer";
 import { TopBar } from "../components/TopBar";
 import { Doodles, Icon, Modal } from "../components/ui";
 import { saveProfile, socket, toast, useApp, useIsHost, useMe } from "../lib/store";
@@ -22,12 +23,12 @@ export function Lobby() {
       <TopBar />
       <main className="relative z-10 mx-auto grid max-w-6xl gap-5 px-3 pb-10 sm:px-5 lg:grid-cols-[1fr_340px]">
         <div className="flex min-w-0 flex-col gap-5">
-          <InviteCard code={state.code} />
+          <InviteCard code={state.code} isPublic={state.isPublic} />
           <section className="card p-5 animate-slide-up">
             <div className="mb-4 flex items-baseline justify-between">
               <h2 className="font-display text-2xl font-bold">Players</h2>
               <span className="font-display text-lg font-semibold text-ink-soft">
-                {state.players.length}/{MAX_PLAYERS}
+                {state.players.length}/{state.maxPlayers}
               </span>
             </div>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
@@ -35,10 +36,10 @@ export function Lobby() {
                 <PlayerCard key={p.id} player={p} index={i} />
               ))}
               {Array.from({ length: Math.max(1, MIN_PLAYERS - state.players.length) }).map((_, i) =>
-                state.players.length + i < MAX_PLAYERS ? (
+                state.players.length + i < state.maxPlayers ? (
                   <div key={`empty-${i}`} className="flex min-h-36 flex-col items-center justify-center gap-1 rounded-2xl border-[3px] border-dashed border-ink/25 p-3 text-center text-sm font-extrabold text-ink/40">
                     <Icon name="plus" size={26} />
-                    Waiting for a friend
+                    {state.isPublic ? "Finding players…" : "Waiting for a friend"}
                   </div>
                 ) : null,
               )}
@@ -46,7 +47,9 @@ export function Lobby() {
           </section>
 
           <section className="card sticky bottom-3 z-20 flex flex-col items-center gap-3 bg-sun p-4 sm:flex-row sm:justify-between sm:p-5">
-            {isHost ? (
+            {state.isPublic ? (
+              <PublicStartBar missing={missing} autoStartAt={state.autoStartAt} />
+            ) : isHost ? (
               <>
                 <div className="text-center sm:text-left">
                   <div className="font-display text-xl font-bold">{missing > 0 ? `Need ${missing} more player${missing > 1 ? "s" : ""}` : "Everyone here?"}</div>
@@ -76,7 +79,7 @@ export function Lobby() {
             )}
           </section>
 
-          <SettingsPanel />
+          {!state.isPublic && <SettingsPanel />}
         </div>
 
         <aside className="lg:sticky lg:top-3 lg:h-[calc(100dvh-100px)]">
@@ -87,7 +90,33 @@ export function Lobby() {
   );
 }
 
-function InviteCard({ code }: { code: string }) {
+function PublicStartBar({ missing, autoStartAt }: { missing: number; autoStartAt: number | null }) {
+  const now = useServerNow(250);
+  const secs = autoStartAt ? Math.max(0, Math.ceil((autoStartAt - now) / 1000)) : null;
+  return (
+    <div className="flex w-full flex-col items-center gap-1 py-1 text-center">
+      <div className="flex items-center gap-3 font-display text-xl font-bold sm:text-2xl">
+        {secs !== null ? (
+          <>Game starts in <span className="inline-block min-w-[2ch] tabular-nums text-tomato-dark">{secs}</span></>
+        ) : (
+          <>
+            Finding {missing} more player{missing === 1 ? "" : "s"}
+            <span className="flex gap-1" aria-hidden="true">
+              {[0, 1, 2].map((i) => (
+                <span key={i} className="h-2.5 w-2.5 animate-bob rounded-full bg-ink" style={{ animationDelay: `${i * 0.15}s` }} />
+              ))}
+            </span>
+          </>
+        )}
+      </div>
+      <div className="text-sm font-bold text-ink/70">
+        {secs !== null ? "More players can still jump in before it starts." : "This is a public game. It starts by itself once enough people join."}
+      </div>
+    </div>
+  );
+}
+
+function InviteCard({ code, isPublic }: { code: string; isPublic: boolean }) {
   const link = `${window.location.origin}/r/${code}`;
   const copy = async () => {
     try {
@@ -112,7 +141,7 @@ function InviteCard({ code }: { code: string }) {
       </svg>
       <div className="relative flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <div className="font-display text-sm font-semibold uppercase tracking-widest text-white/80">Room code</div>
+          <div className="font-display text-sm font-semibold uppercase tracking-widest text-white/80">{isPublic ? "Public game · invite a friend" : "Room code"}</div>
           <div className="text-outline font-display text-5xl font-bold tracking-[0.18em] sm:text-6xl" style={{ WebkitTextStroke: "5px var(--color-ink)" }}>
             {code}
           </div>

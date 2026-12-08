@@ -6,6 +6,7 @@ import type { PublicState } from "../shared/protocol.js";
 
 const PORT = 3999;
 process.env.PORT = String(PORT);
+process.env.FAUXPAS_FAST_PUBLIC = "1";
 await import("../server/src/index.js");
 const URL = `http://localhost:${PORT}`;
 
@@ -354,14 +355,98 @@ async function main() {
     "a non-host faker never receives any custom words" + (tFake === trio[0] ? " (skipped: host was the faker)" : ""),
   );
 
-  for (const c of [...all, ...big, ...extra, ...trio]) c.close();
+  const pub = await testPublicRooms();
+  for (const c of [...all, ...big, ...extra, ...trio, ...pub]) c.close();
+}
+
+async function testPublicRooms(): Promise<TestClient[]> {
+  section("Public games: Play button matchmaking");
+  const pub = ["P1", "P2", "P3", "P4"].map((n) => new TestClient(URL, n));
+  const [p1, p2, p3, p4] = pub;
+  const r1 = await p1.quickPlay();
+  check(r1.ok && p1.state?.isPublic === true, "Play opens a public room when none is waiting");
+  await p2.quickPlay();
+  check(p2.code === p1.code, "the next player is matched into the same room");
+  await p1.waitFor((s) => s.players.length === 2, 3000, "2 in public room");
+  check(p1.state!.autoStartAt === null, "no countdown with fewer than 3 players");
+  check(p1.state!.hostId === "" && p1.state!.maxPlayers === 8, "public rooms have no host and hold 8 players");
+  const before = p1.state!.settings.drawTime;
+  p1.sock.emit("host:settings", { drawTime: 60 });
+  p1.sock.emit("host:kick", p2.playerId);
+  p1.sock.emit("host:start");
+  await sleep(300);
+  check(p1.state!.settings.drawTime === before && p1.state!.players.length === 2 && p1.state!.phase === "lobby", "host actions are ignored in public rooms");
+  await p3.quickPlay();
+  check(p3.code === p1.code, "a third player joins the same room");
+  const counting = await p1.waitFor((s) => s.autoStartAt !== null, 3000, "countdown");
+  check(counting.autoStartAt! - Date.now() > 1000, "a countdown starts once 3 players are in");
+  await p1.waitFor((s) => s.phase === "roleReveal", 8000, "auto start");
+  check(true, "the game starts by itself when the countdown ends");
+  await p4.quickPlay();
+  check(p4.code === p1.code, "a player who presses Play mid-round joins the running game");
+  await sleep(200);
+  check(p4.you?.role === "spectator" && p4.you.word === null, "they watch this round without the word");
+
+  const players = [p1, p2, p3];
+  await playDrawingPhase(players);
+  await p1.waitFor((s) => s.phase === "voting", 15000, "public voting");
+  await sleep(200);
+  const fake = fakeOf(players)[0];
+  for (const c of players) c.sock.emit("vote:cast", c === fake ? players.find((x) => x !== fake)!.playerId : fake.playerId);
+  await p1.waitFor((s) => s.phase === "guess", 12000, "public guess");
+  fake.sock.emit("guess:submit", "nope nope");
+  await p1.waitFor((s) => s.phase === "results", 5000, "public results");
+  check(p1.state!.autoStartAt !== null, "results show a countdown to the next round");
+  const next = await p1.waitFor((s) => s.phase === "roleReveal" && s.game!.round === 2, 8000, "auto next round");
+  check(next.players.find((p) => p.id === p4.playerId)?.inRound === true, "the next round starts by itself and includes the new player");
+
+  const fill = ["P5", "P6", "P7", "P8"].map((n) => new TestClient(URL, n));
+  for (const c of fill) await c.quickPlay();
+  check(fill.every((c) => c.code === p1.code), "players keep filling the room up to 8");
+  const p9 = new TestClient(URL, "P9");
+  await p9.quickPlay();
+  check(p9.code !== p1.code && p9.state?.isPublic === true, "once a room is full, Play opens a new public room");
+
+  section("Public games: vote to remove a player");
+  const [p2b, p3b] = [p2, p3];
+  const troll = fill[0];
+  p1.sock.emit("kick:vote", troll.playerId);
+  p1.sock.emit("kick:vote", troll.playerId); // a second vote from the same player doesn't count
+  p1.sock.emit("kick:vote", p1.playerId); // can't vote against yourself
+  await p1.waitFor((s) => s.kickVotes[troll.playerId] === 1, 3000, "first kick vote");
+  await sleep(200);
+  check(p1.state!.kickVotes[troll.playerId] === 1 && !p1.state!.kickVotes[p1.playerId], "each player's vote counts once, and nobody can vote against themselves");
+  p2b.sock.emit("kick:vote", troll.playerId);
+  p3b.sock.emit("kick:vote", troll.playerId);
+  await p1.waitFor((s) => s.kickVotes[troll.playerId] === 3, 3000, "3 kick votes");
+  check(p1.state!.players.some((p) => p.id === troll.playerId), "3 of the 7 other players isn't enough to remove someone");
+  p4.sock.emit("kick:vote", troll.playerId);
+  await p1.waitFor((s) => !s.players.some((p) => p.id === troll.playerId), 3000, "troll removed");
+  await sleep(200);
+  check(troll.kickedReason?.includes("voted"), "a majority (4 of 7) removes the player, and they're told why");
+  const back = await troll.join(p1.code);
+  check(!back.ok, "a removed player can't rejoin with the room code");
+  const again = new TestClient(URL, "Troll2"); // same address, fresh session (like a new tab)
+  await again.quickPlay();
+  check(again.code !== p1.code, "pressing Play again never puts them back in that room");
+  const rejoin = await p2.reconnect();
+  check(rejoin.ok && rejoin.code === p1.code, "players already in the room can still reconnect from the same network");
+
+  const priv = ["K1", "K2", "K3"].map((n) => new TestClient(URL, n));
+  await priv[0].create();
+  for (const c of priv.slice(1)) await c.join(priv[0].code);
+  priv[1].sock.emit("kick:vote", priv[2].playerId);
+  priv[0].sock.emit("kick:vote", priv[2].playerId);
+  await sleep(300);
+  check(priv[0].state!.players.length === 3 && Object.keys(priv[0].state!.kickVotes).length === 0, "vote-kick is off in private rooms (the host can remove players)");
+  return [...pub, ...fill, p9, again, ...priv];
 }
 
 const start = Date.now();
 setTimeout(() => {
-  console.log(`\n✗ FAIL: test hung (watchdog after 180s). ${passes} passed, ${failures + 1} failed`);
+  console.log(`\n✗ FAIL: test hung (watchdog after 240s). ${passes} passed, ${failures + 1} failed`);
   process.exit(1);
-}, 180_000).unref();
+}, 240_000).unref();
 main()
   .catch((err) => {
     failures++;

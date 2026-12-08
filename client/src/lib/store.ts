@@ -245,11 +245,20 @@ window.addEventListener("popstate", () => {
   set({ route });
 });
 
-export async function createRoom(profile: Profile): Promise<boolean> {
+export function createRoom(profile: Profile) {
+  return openRoom("room:create", profile);
+}
+
+/** Drop into a public game with strangers (or open one if none has space). */
+export function quickPlay(profile: Profile) {
+  return openRoom("room:quickplay", profile);
+}
+
+async function openRoom(event: "room:create" | "room:quickplay", profile: Profile): Promise<boolean> {
   saveProfile(profile);
   set({ joining: true, joinError: null, kicked: null });
   const r = await new Promise<Ack<JoinResult>>((resolve) =>
-    socket.timeout(8000).emit("room:create", profile, (err, res) => resolve(err ? { ok: false, error: "The server didn't answer. Check your connection." } : res)),
+    socket.timeout(8000).emit(event, profile, (err, res) => resolve(err ? { ok: false, error: "The server didn't answer. Check your connection." } : res)),
   );
   set({ joining: false });
   if (!r.ok) {

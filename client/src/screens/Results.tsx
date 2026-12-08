@@ -3,6 +3,7 @@ import type { PublicPlayer, RoundResult, VoteEntry } from "../../../shared/proto
 import { Avatar } from "../components/Avatar";
 import { Chat } from "../components/Chat";
 import { DrawingBoard } from "../components/DrawingBoard";
+import { useServerNow } from "../components/Timer";
 import { TopBar } from "../components/TopBar";
 import { Icon } from "../components/ui";
 import { downloadDrawing } from "../lib/exportImage";
@@ -146,7 +147,9 @@ export function Results() {
           </div>
 
           <div className="card sticky bottom-3 z-10 flex flex-col gap-2.5 bg-sun p-4">
-            {isHost ? (
+            {state.isPublic ? (
+              <AutoNext autoStartAt={state.autoStartAt} finalRound={r.isFinalRound} />
+            ) : isHost ? (
               <>
                 <button
                   className="btn btn-primary w-full py-4 text-2xl"
@@ -240,6 +243,19 @@ function Confetti() {
           }}
         />
       ))}
+    </div>
+  );
+}
+
+function AutoNext({ autoStartAt, finalRound }: { autoStartAt: number | null; finalRound: boolean }) {
+  const now = useServerNow(250);
+  const secs = autoStartAt ? Math.max(0, Math.ceil((autoStartAt - now) / 1000)) : null;
+  return (
+    <div className="py-1 text-center">
+      <div className="font-display text-xl font-bold">
+        {secs === null ? "Getting the next round ready…" : <>{finalRound ? "New game" : "Next round"} in <span className="tabular-nums text-tomato-dark">{secs}</span></>}
+      </div>
+      {finalRound && <p className="text-xs font-bold text-ink/70">A new game resets the scoreboard.</p>}
     </div>
   );
 }

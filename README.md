@@ -7,6 +7,8 @@ If you catch them, they still get one guess at the word to steal the win.
 
 - No accounts: pick a name and an avatar, create a room, send the link.
 - Private rooms with a 5-letter code and an invite link (`https://your-site/r/ABCDE`).
+- A **Play** button that matches you into a public game with other players (up to 8 per room). Public games have no host: they start by themselves 25 seconds after 3 players are in (5 seconds once the room is full), play 3 rounds, and move on to the next round after a 15-second results screen. Players who arrive mid-round watch and join from the next round.
+- Vote-kick in public games: the flag button at the top lets players vote to remove someone. A majority of the other players (at least 2) removes them, and they can't rejoin that room from the same network.
 - 600+ built-in words in 12 categories, with easy/medium/hard tags, plus custom word lists.
 - Server-authoritative: turns, timers, strokes, votes and scores are all decided on the server. The secret word is never sent to the faker's browser before the reveal.
 

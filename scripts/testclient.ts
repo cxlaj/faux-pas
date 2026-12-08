@@ -60,6 +60,16 @@ export class TestClient {
     );
   }
 
+  async quickPlay(): Promise<Ack<JoinResult>> {
+    await this.connected();
+    return new Promise((resolve) =>
+      this.sock.emit("room:quickplay", { name: this.name, avatar: { eyes: 2, mouth: 1, hat: 4 } }, (r) => {
+        if (r.ok) Object.assign(this, { playerId: r.playerId, token: r.token, code: r.code });
+        resolve(r);
+      }),
+    );
+  }
+
   async join(code: string, token?: string): Promise<Ack<JoinResult>> {
     await this.connected();
     const r6 = () => Math.floor(Math.random() * 6);

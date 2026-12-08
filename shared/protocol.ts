@@ -12,6 +12,19 @@ export const ROLE_REVEAL_MS = 6000;
 export const VOTE_REVEAL_MS = 6500;
 export const TURN_GAP_MS = 1400;
 export const TWO_FAKES_MIN_PLAYERS = 7;
+/** Public (matchmade) rooms are smaller so games keep moving. */
+export const PUBLIC_MAX_PLAYERS = 8;
+/** Public lobby countdown once enough players are in. */
+export const PUBLIC_LOBBY_COUNTDOWN_MS = 25_000;
+/** Public lobby countdown once the room is full. */
+export const PUBLIC_FULL_COUNTDOWN_MS = 5_000;
+/** Pause on the results screen before a public room moves on by itself. */
+export const PUBLIC_RESULTS_MS = 15_000;
+
+/** Votes needed to remove a player from a public room: a majority of the other connected players, and at least 2. */
+export function kickVotesNeeded(othersConnected: number) {
+  return Math.max(2, Math.floor(othersConnected / 2) + 1);
+}
 
 /** 12 marker colours that stay distinct from each other on a white canvas. */
 export const PLAYER_COLORS = [
@@ -171,6 +184,13 @@ export interface PublicState {
   categories: CategoryMeta[];
   game: PublicGame | null;
   gamesPlayed: number;
+  /** Matchmade room: no host controls, starts and continues by itself. */
+  isPublic: boolean;
+  maxPlayers: number;
+  /** Public rooms only: when the lobby countdown or results pause ends. */
+  autoStartAt: number | null;
+  /** Public rooms only: target player id -> number of votes to remove them. */
+  kickVotes: Record<string, number>;
 }
 
 /** Private, per-player info. The secret word is only ever present for real artists. */
@@ -218,10 +238,14 @@ export interface ClientToServer {
   "time:sync": (clientTime: number, ack: (serverTime: number) => void) => void;
   "room:create": (p: Omit<JoinPayload, "code" | "token">, ack: (r: Ack<JoinResult>) => void) => void;
   "room:join": (p: JoinPayload, ack: (r: Ack<JoinResult>) => void) => void;
+  /** Join a public room with free space, or open a new one. */
+  "room:quickplay": (p: Omit<JoinPayload, "code" | "token">, ack: (r: Ack<JoinResult>) => void) => void;
   "room:leave": () => void;
   "player:update": (p: { name?: string; avatar?: Avatar; color?: string }) => void;
   "host:settings": (p: Partial<Settings>) => void;
   "host:kick": (playerId: string) => void;
+  /** Public rooms: vote to remove another player. Votes can't be taken back. */
+  "kick:vote": (playerId: string) => void;
   "host:start": () => void;
   "host:next": () => void;
   "host:lobby": () => void;

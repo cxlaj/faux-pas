@@ -5,6 +5,10 @@ import {
   MAX_STROKE_POINTS,
   MIN_PLAYERS,
   PLAYER_COLORS,
+  PUBLIC_FULL_COUNTDOWN_MS,
+  PUBLIC_LOBBY_COUNTDOWN_MS,
+  PUBLIC_MAX_PLAYERS,
+  PUBLIC_RESULTS_MS,
   ROLE_REVEAL_MS,
   SETTING_LIMITS,
   TURN_GAP_MS,
@@ -25,6 +29,7 @@ import {
   type VoteEntry,
   type VoteReveal,
   type WinReason,
+  kickVotesNeeded,
 } from "../../shared/protocol.js";
 import { CATEGORIES, CATEGORY_IDS, CATEGORY_META } from "./words.js";
 import {
@@ -63,6 +68,8 @@ export interface Player {
   inRound: boolean;
   chatLimiter: RateLimiter;
   removeTimer: NodeJS.Timeout | null;
+  /** Address they joined from, so a player voted out of a public room can't walk straight back in. */
+  ip: string;
 }
 
 interface RoundState {
@@ -96,6 +103,12 @@ const GAME_GRACE_MS = 120_000;
 const HOST_GRACE_MS = 6_000;
 const NETWORK_GRACE_MS = 300;
 
+// Test hook (npm test only): shrinks public-room waits so a full round runs in seconds.
+const FAST_PUBLIC = process.env.FAUXPAS_FAST_PUBLIC === "1";
+const LOBBY_COUNTDOWN_MS = FAST_PUBLIC ? 3000 : PUBLIC_LOBBY_COUNTDOWN_MS;
+const FULL_COUNTDOWN_MS = FAST_PUBLIC ? 1000 : PUBLIC_FULL_COUNTDOWN_MS;
+const RESULTS_PAUSE_MS = FAST_PUBLIC ? 1500 : PUBLIC_RESULTS_MS;
+
 export const DEFAULT_SETTINGS: Settings = {
   drawTime: 15,
   turnsPerPlayer: 2,
@@ -122,23 +135,39 @@ export class Room {
   private usedWords = new Set<string>();
   private lastFakeIds: string[] = [];
   private bannedTokens = new Set<string>();
+  private bannedIps = new Set<string>();
+  /** Public rooms: target id -> ids of players who voted to remove them. */
+  private kickVotes = new Map<string, Set<string>>();
   private timer: NodeJS.Timeout | null = null;
   private timerGen = 0;
   private hostTimer: NodeJS.Timeout | null = null;
+  /** Public rooms: the lobby countdown / results pause. */
+  private autoTimer: NodeJS.Timeout | null = null;
+  private autoStartAt: number | null = null;
+  private autoPhase: Phase | null = null;
 
   constructor(
     readonly code: string,
     private io: IO,
-  ) {}
+    /** Matchmade room: nobody is host, it starts and moves on by itself. */
+    readonly isPublic = false,
+  ) {
+    if (isPublic) this.settings.rounds = 3;
+    if (isPublic && FAST_PUBLIC) Object.assign(this.settings, { drawTime: 5, turnsPerPlayer: 1, discussionTime: 2, voteTime: 10 });
+  }
+
+  get maxPlayers() {
+    return this.isPublic ? PUBLIC_MAX_PLAYERS : MAX_PLAYERS;
+  }
 
   // ───────────────────────────── players ─────────────────────────────
 
   get isFull() {
-    return this.players.size >= MAX_PLAYERS;
+    return this.players.size >= this.maxPlayers;
   }
 
-  isBanned(token: string | undefined) {
-    return !!token && this.bannedTokens.has(token);
+  isBanned(token: string | undefined, ip?: string) {
+    return (!!token && this.bannedTokens.has(token)) || (!!ip && this.bannedIps.has(ip));
   }
 
   findByToken(token: string | undefined): Player | undefined {
@@ -169,7 +198,7 @@ export class Room {
     return PLAYER_COLORS.filter((c) => !used.has(c));
   }
 
-  addPlayer(name: string, avatar: Avatar, wantedColor?: string): Player {
+  addPlayer(name: string, avatar: Avatar, wantedColor?: string, ip = ""): Player {
     const free = this.freeColors();
     const color = wantedColor && free.includes(wantedColor as never) ? wantedColor : free[0];
     const player: Player = {
@@ -186,6 +215,7 @@ export class Room {
       inRound: false,
       chatLimiter: new RateLimiter(5, 1),
       removeTimer: null,
+      ip,
     };
     this.players.set(player.id, player);
     if (!this.hostId || !this.players.has(this.hostId)) this.hostId = player.id;
@@ -266,18 +296,57 @@ export class Room {
   }
 
   kick(byId: string, targetId: string) {
-    if (byId !== this.hostId || byId === targetId) return;
+    if (this.isPublic || byId !== this.hostId || byId === targetId) return;
     const target = this.players.get(targetId);
     if (!target) return;
+    this.eject(target, "The host removed you from the room.", `${target.name} was removed by the host`);
+  }
+
+  private eject(target: Player, reason: string, message: string) {
     this.bannedTokens.add(target.token);
+    if (this.isPublic && target.ip) this.bannedIps.add(target.ip);
     const sock = target.socketId ? this.io.sockets.sockets.get(target.socketId) : null;
     if (sock) {
-      sock.emit("kicked", "The host removed you from the room.");
+      sock.emit("kicked", reason);
       sock.leave(this.code);
       sock.data.roomCode = undefined;
       sock.data.playerId = undefined;
     }
-    this.removePlayer(targetId, `${target.name} was removed by the host`);
+    this.removePlayer(target.id, message);
+  }
+
+  private kickNeeded(targetId: string) {
+    return kickVotesNeeded(this.connectedPlayers().filter((p) => p.id !== targetId).length);
+  }
+
+  /** Public rooms have no host, so players remove trolls by majority vote. */
+  voteKick(voterId: string, targetId: string) {
+    if (!this.isPublic || voterId === targetId) return;
+    const target = this.players.get(targetId);
+    if (!target || !this.players.has(voterId)) return;
+    const votes = this.kickVotes.get(targetId) ?? new Set<string>();
+    if (votes.has(voterId)) return;
+    votes.add(voterId);
+    this.kickVotes.set(targetId, votes);
+    this.system(`Someone voted to remove ${target.name} (${votes.size}/${this.kickNeeded(targetId)})`);
+    if (!this.applyKickVotes()) this.broadcast();
+  }
+
+  /** Remove anyone who has reached the vote threshold. Returns true if someone was removed. */
+  private applyKickVotes(): boolean {
+    for (const [targetId, votes] of this.kickVotes) {
+      const target = this.players.get(targetId);
+      if (!target) {
+        this.kickVotes.delete(targetId);
+        continue;
+      }
+      if (votes.size >= this.kickNeeded(targetId)) {
+        this.kickVotes.delete(targetId);
+        this.eject(target, "The other players voted to remove you from this game.", `${target.name} was removed by a vote`);
+        return true;
+      }
+    }
+    return false;
   }
 
   private removePlayer(playerId: string, message: string) {
@@ -285,6 +354,8 @@ export class Room {
     if (!player) return;
     if (player.removeTimer) clearTimeout(player.removeTimer);
     this.players.delete(playerId);
+    this.kickVotes.delete(playerId);
+    for (const votes of this.kickVotes.values()) votes.delete(playerId);
     this.system(message);
     if (playerId === this.hostId) this.migrateHost();
     if (this.players.size === 0) {
@@ -301,7 +372,7 @@ export class Room {
     const next = candidates.find((p) => p.connected) ?? candidates[0];
     if (!next || next.id === this.hostId) return;
     this.hostId = next.id;
-    this.system(`${next.name} is now the host`);
+    if (!this.isPublic) this.system(`${next.name} is now the host`);
     this.broadcast();
   }
 
@@ -352,7 +423,7 @@ export class Room {
   // ───────────────────────────── settings ─────────────────────────────
 
   updateSettings(byId: string, raw: Partial<Settings>) {
-    if (byId !== this.hostId) return;
+    if (this.isPublic || byId !== this.hostId) return;
     if (this.phase !== "lobby" && this.phase !== "results") return;
     if (!raw || typeof raw !== "object") return;
     const s = this.settings;
@@ -433,11 +504,15 @@ export class Room {
   }
 
   startGame(byId: string) {
-    if (byId !== this.hostId || this.phase !== "lobby") return;
+    if (this.isPublic || byId !== this.hostId || this.phase !== "lobby") return;
     if (this.connectedPlayers().length < MIN_PLAYERS) {
       this.notify(byId, "error", `You need at least ${MIN_PLAYERS} players to start.`);
       return;
     }
+    this.newGame();
+  }
+
+  private newGame() {
     for (const p of this.players.values()) {
       p.score = 0;
       p.wins = 0;
@@ -447,25 +522,67 @@ export class Room {
   }
 
   next(byId: string) {
-    if (byId !== this.hostId || this.phase !== "results" || !this.game?.result) return;
+    if (this.isPublic || byId !== this.hostId || this.phase !== "results" || !this.game?.result) return;
     if (this.connectedPlayers().length < MIN_PLAYERS) {
       this.notify(byId, "error", `You need at least ${MIN_PLAYERS} connected players.`);
       return;
     }
-    if (this.game.result.isFinalRound) {
-      for (const p of this.players.values()) {
-        p.score = 0;
-        p.wins = 0;
-      }
-      this.gamesPlayed++;
-      this.startRound(1);
-    } else {
-      this.startRound(this.game.round + 1);
+    this.continueAfterResults();
+  }
+
+  private continueAfterResults() {
+    if (this.game?.result?.isFinalRound) this.newGame();
+    else this.startRound((this.game?.round ?? 0) + 1);
+  }
+
+  /**
+   * Public rooms run themselves: a countdown starts once enough players are in
+   * the lobby (short once it's full), and results move on after a pause.
+   * Called on every broadcast, so it follows any change in players or phase.
+   */
+  private refreshAuto() {
+    if (!this.isPublic) return;
+    const now = Date.now();
+    const n = this.connectedPlayers().length;
+    let wait: number | null = null;
+    if (this.phase === "lobby" && n >= MIN_PLAYERS)
+      wait = n >= this.maxPlayers ? FULL_COUNTDOWN_MS : LOBBY_COUNTDOWN_MS;
+    else if (this.phase === "results") wait = RESULTS_PAUSE_MS;
+
+    if (wait === null) return this.cancelAuto();
+    if (this.autoPhase === this.phase && this.autoStartAt !== null && this.autoStartAt - now <= wait) return;
+    this.cancelAuto();
+    this.autoPhase = this.phase;
+    this.autoStartAt = now + wait;
+    this.autoTimer = setTimeout(() => this.autoFire(), wait);
+  }
+
+  private cancelAuto() {
+    if (this.autoTimer) clearTimeout(this.autoTimer);
+    this.autoTimer = null;
+    this.autoStartAt = null;
+    this.autoPhase = null;
+  }
+
+  private autoFire() {
+    const phase = this.autoPhase;
+    this.autoTimer = null;
+    this.autoStartAt = null;
+    this.autoPhase = null;
+    if (phase !== this.phase) return this.broadcast();
+    try {
+      if (this.connectedPlayers().length < MIN_PLAYERS) {
+        if (this.phase === "results") this.toLobby("Waiting for more players to join…");
+        else this.broadcast();
+      } else if (this.phase === "lobby") this.newGame();
+      else if (this.phase === "results") this.continueAfterResults();
+    } catch (err) {
+      console.error(`[room ${this.code}] auto start error`, err);
     }
   }
 
   backToLobby(byId: string) {
-    if (byId !== this.hostId || this.phase === "lobby") return;
+    if (this.isPublic || byId !== this.hostId || this.phase === "lobby") return;
     this.toLobby("The host returned everyone to the lobby.");
   }
 
@@ -481,7 +598,7 @@ export class Room {
   }
 
   skip(byId: string) {
-    if (byId !== this.hostId) return;
+    if (this.isPublic || byId !== this.hostId) return;
     if (this.phase === "discussion") this.startVoting(false);
     else if (this.phase === "roleReveal") this.startDrawing();
   }
@@ -919,7 +1036,12 @@ export class Room {
       }));
     return {
       code: this.code,
-      hostId: this.hostId,
+      // Public rooms have no host as far as players are concerned.
+      hostId: this.isPublic ? "" : this.hostId,
+      isPublic: this.isPublic,
+      maxPlayers: this.maxPlayers,
+      autoStartAt: this.autoStartAt,
+      kickVotes: Object.fromEntries([...this.kickVotes].filter(([, v]) => v.size > 0).map(([id, v]) => [id, v.size])),
       phase: this.phase,
       players,
       settings: withCustomWords
@@ -952,6 +1074,7 @@ export class Room {
 
   broadcast() {
     this.touch();
+    this.refreshAuto();
     const hostSocket = this.players.get(this.hostId)?.socketId;
     if (hostSocket) {
       this.io.to(this.code).except(hostSocket).emit("state", this.publicState(false));
@@ -965,6 +1088,7 @@ export class Room {
 
   dispose() {
     this.clearTimer();
+    this.cancelAuto();
     if (this.hostTimer) clearTimeout(this.hostTimer);
     for (const p of this.players.values()) if (p.removeTimer) clearTimeout(p.removeTimer);
   }
